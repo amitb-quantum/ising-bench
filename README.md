@@ -70,14 +70,17 @@ python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_
 
 ### `src/ising_benchmark.py`
 Two-arm comparative benchmark.
-- **Simulated arm:** distance-3 surface code, Monte-Carlo Pauli-error sampling
-  in the stabilizer frame, depolarizing noise. Learned CNN decoder vs.
-  logistic-regression (memoryless) baseline, scored on logical error rate.
+- **Simulated arm:** distance-3 rotated surface code, depolarizing noise on data
+  qubits, perfect syndrome measurement. Errors are sampled with NumPy; CUDA-Q is
+  not used. A small 2D CNN is compared with always guessing "no flip", logistic
+  regression, and the exact optimal decoder, scored on logical error rate.
 - **Real arm:** reads counts directly from JSON files on disk (NOT the DB —
   see Data Notes). Tests whether one qubit's bit is predictable from the others
   beyond its own marginal = a correlation probe.
 
-Run: `python src/ising_benchmark.py [--skip-sim] [--skip-real]`
+Run: `python src/ising_benchmark.py [--skip-sim] [--skip-real] [--results-dir DIR]`
+
+Checks: `python -m pytest tests` (needs `pytest`)
 
 ### `src/mi_matrix.py`
 Per-width pairwise **mutual-information matrix** from the counts. Miller-Madow
@@ -120,12 +123,45 @@ Source: `~/quantum_central_db/` (~602 MB).
 ## Results so far
 
 ### Simulated arm
-Learned decoder LER 0.090 vs memoryless 0.022 — **baseline wins.** This is
-correct/expected: noise is independent depolarizing, so there is no correlation
-for the learned decoder to exploit, AND the net underfits (full-batch, 30 epochs,
-8 stabilizers, near-linear task). Mirrors the known result that simple methods
-beat learned ones on linearly-separable problems. The benchmark is an honest
-instrument; the simulated task just isn't in the regime where learning helps.
+
+> **Correction, 2026-12-25.** Earlier versions reported a learned-decoder logical
+> error rate (LER) of 0.090 against 0.022 for a "memoryless" baseline, and
+> concluded that the baseline wins. **That result is withdrawn.**
+>
+> - **The simulated code was not a surface code.** All 8 checks acted on X errors,
+>   and only 6 were independent. This is three separate 3-bit repetition codes. A
+>   distance-3 rotated surface code has 4 X checks and 4 Z checks.
+> - **The network had learned nothing.** Its LER equalled always guessing "no
+>   flip" on the same test samples (both 0.0902). It was trained for only 30
+>   full-batch steps.
+> - **The explanation was incomplete.** It noted underfitting, but also blamed noise
+>   without correlations. Too little training accounts for the 0.090 by itself, and
+>   the wrong code makes both numbers meaningless as surface-code results.
+> - **Two descriptions were wrong.** The "CNN" was a fully connected network, and
+>   CUDA-Q was initialised but not used to generate samples.
+>
+> The real arm and the idle-correlation experiments below do not use this code and
+> are not affected.
+
+Corrected result: d = 3, p = 0.05, 200,000 training and 200,000 separate test
+samples.
+
+| Decoder | LER |
+|---|---:|
+| Always guess "no flip" | 0.0933 |
+| Logistic regression on syndrome bits | 0.0214 |
+| CNN, three independent trainings | 0.0154, 0.0153, 0.0154 |
+| Optimal decoder, same test samples | 0.0155 |
+| Optimal decoder, exact value | 0.0152 |
+
+The 95% sampling uncertainty on the CNN and optimal rows is about ±0.0005, so the
+CNN matches the optimal decoder to within sampling error.
+
+**What this does and does not show.** It shows that the benchmark now simulates a
+surface code and that the network trains properly. It is not evidence that learned
+decoders are better in general: at d = 3 there are only 256 syndromes, so a lookup
+table is already optimal, and logistic regression is a weak baseline. The noise has
+no correlation between qubits, so it does not test the thesis above.
 
 ### Real arm — MI matrix (mean off-diagonal MI, bits)
 | width | n_jobs | mean off-diag MI | max MI |

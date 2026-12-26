@@ -6,10 +6,10 @@ Two arms, same question ("does a learned model beat an independence-assuming
 baseline?"), instantiated on the data each source genuinely contains:
 
   SIMULATED ARM  — true quantum error correction.
-      CUDA-Q builds a distance-3 surface code, injects a depolarizing noise
-      model, emits genuine (syndrome, logical-label) pairs. A small CNN decoder
-      (Ising-style) is compared against a memoryless minimum-weight-style
-      baseline on logical error rate.
+      NumPy samples depolarizing errors on a rotated surface code with perfect
+      syndrome measurement, giving (syndrome, logical-flip) pairs. A small CNN
+      decoder is compared on logical error rate with always guessing "no flip",
+      a linear baseline, and (at distance 3) the exact optimal decoder.
 
   REAL ARM       — correlation structure (NOT decoding).
       Your quantum_central_db jobs hold raw measurement counts, not QEC
@@ -46,96 +46,136 @@ DB_PATH       = "/home/manager/quantum_central_db/quantum_data.db"
 DATA_DIR      = "/home/manager/quantum_central_db"
 RESULTS_DIR   = Path.home() / "ising-bench" / "results"
 N_RECENT_JOBS = 50            # real arm: cap most-recent jobs pulled
-SURFACE_DIST  = 3             # simulated arm: code distance (odd; 3 or 5)
-N_SYNDROMES   = 20000         # simulated arm: training/eval samples
+SURFACE_DIST  = 3             # simulated arm: code distance (odd)
+N_TRAIN       = 200_000       # simulated arm: training samples
+N_TEST        = 200_000       # simulated arm: held-out samples
 PHYS_ERROR    = 0.05          # simulated arm: depolarizing rate
-EPOCHS        = 30
+SIM_EPOCHS    = 6             # simulated arm: passes over the training samples
+SIM_BATCH     = 1024
+SIM_REPEATS   = 3             # simulated arm: independent CNN trainings
+EPOCHS        = 30            # real arm
 SEED          = 1234
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+if DEVICE.type == "cpu":
+    torch.set_num_threads(1)  # these networks are so small that more threads run slower
 torch.manual_seed(SEED)
 np.random.seed(SEED)
 
 
 # =============================================================================
-# SIMULATED ARM — genuine surface-code QEC with CUDA-Q
+# SIMULATED ARM — rotated surface code, code-capacity depolarizing noise
 # =============================================================================
-def generate_surface_code_data(distance: int, n_samples: int, p_err: float):
+def rotated_surface_code(d: int):
+    """Checks of the distance-d rotated surface code on d*d data qubits.
+
+    Returns (x_checks, z_checks, logical_x, logical_z). Each check is
+    ((row, col), qubits), where (row, col) is its place on a (d+1) x (d+1) grid.
+    X and Z checks alternate like a chessboard. Only X checks sit on the top and
+    bottom edges and only Z checks on the left and right edges.
     """
-    Build distance-d surface-code syndromes under a depolarizing noise model
-    using CUDA-Q, returning (syndromes, logical_labels).
+    if d < 3 or d % 2 == 0:
+        raise ValueError("distance must be odd and at least 3")
+    x_checks, z_checks = [], []
+    for r in range(d + 1):
+        for c in range(d + 1):
+            qubits = [i * d + j for i in (r - 1, r) for j in (c - 1, c)
+                      if 0 <= i < d and 0 <= j < d]
+            is_x = (r + c) % 2 == 0
+            on_top_or_bottom, on_side = r in (0, d), c in (0, d)
+            if len(qubits) == 4 or (len(qubits) == 2 and (is_x if on_top_or_bottom else not is_x)):
+                (x_checks if is_x else z_checks).append(((r, c), qubits))
+    logical_x = [i * d for i in range(d)]  # left column
+    logical_z = list(range(d))             # top row
+    return x_checks, z_checks, logical_x, logical_z
 
-    The surface code on a d x d data-qubit lattice has (d*d - 1) stabilizers.
-    We simulate noise -> stabilizer measurement -> logical parity, producing
-    the exact (syndrome -> logical flip) supervised task a decoder solves.
+
+def parity_matrix(supports, n: int) -> np.ndarray:
+    m = np.zeros((len(supports), n), dtype=np.int64)
+    for row, qubits in enumerate(supports):
+        m[row, qubits] = 1
+    return m
+
+
+def measure(x_part, z_part, d: int):
+    """Syndromes (X checks first, then Z checks) and the logical-Z flip.
+
+    Z checks and logical Z see the X part of an error; X checks see the Z part.
     """
-    import cudaq
+    x_checks, z_checks, _, logical_z = rotated_surface_code(d)
+    hx = parity_matrix([q for _, q in x_checks], d * d)
+    hz = parity_matrix([q for _, q in z_checks], d * d)
+    syndromes = np.concatenate([z_part @ hx.T % 2, x_part @ hz.T % 2], axis=1)
+    return syndromes, x_part[:, logical_z].sum(axis=1) % 2
 
-    cudaq.set_target("nvidia")  # cuStateVec fp32 on the A1000
 
-    d = distance
-    n_data = d * d
-    n_stab = d * d - 1  # X- and Z-type stabilizers on the rotated lattice
+def generate_surface_code_data(distance: int, n_samples: int, p_err: float, rng):
+    """Sample depolarizing noise: each qubit gets X, Y or Z with probability p/3 each."""
+    n = distance * distance
+    pauli = np.where(rng.random((n_samples, n)) < p_err, rng.integers(1, 4, (n_samples, n)), 0)
+    syndromes, labels = measure((pauli == 1) | (pauli == 2), (pauli == 2) | (pauli == 3), distance)
+    return syndromes.astype(np.float32), labels.astype(np.float32)
 
-    # Stabilizer support: each stabilizer touches up to 4 neighbouring data
-    # qubits on the lattice. We build a plaquette/vertex adjacency for the
-    # rotated surface code.
-    def lattice_stabilizers(d):
-        coords = [(r, c) for r in range(d) for c in range(d)]
-        idx = {rc: i for i, rc in enumerate(coords)}
-        stabs = []
-        # plaquettes (Z-type): every 2x2 cell of data qubits
-        for r in range(d - 1):
-            for c in range(d - 1):
-                cell = [(r, c), (r, c + 1), (r + 1, c), (r + 1, c + 1)]
-                stabs.append([idx[q] for q in cell])
-        # weight-2 boundary stabilizers (X-type) along edges
-        for c in range(d - 1):
-            stabs.append([idx[(0, c)], idx[(0, c + 1)]])
-            stabs.append([idx[(d - 1, c)], idx[(d - 1, c + 1)]])
-        return stabs[: (d * d - 1)]
 
-    stabs = lattice_stabilizers(d)
-    n_stab = len(stabs)
+def exact_optimum(p_err: float):
+    """Optimal d=3 decoder from all 4**9 error patterns: (lookup table, exact LER)."""
+    d, n = 3, 9
+    pauli = np.arange(4 ** n)[:, None] // 4 ** np.arange(n) % 4
+    weight = (pauli > 0).sum(axis=1)
+    prob = (p_err / 3) ** weight * (1 - p_err) ** (n - weight)
+    syndromes, flips = measure((pauli == 1) | (pauli == 2), (pauli == 2) | (pauli == 3), d)
+    joint = np.zeros((2 ** (n - 1), 2))
+    np.add.at(joint, (syndrome_index(syndromes), flips), prob)
+    return joint.argmax(axis=1), float(joint.min(axis=1).sum())
 
-    syndromes = np.zeros((n_samples, n_stab), dtype=np.float32)
-    labels = np.zeros((n_samples,), dtype=np.float32)
 
-    # Monte-Carlo Pauli-error sampling (standard stabilizer-frame simulation;
-    # exact for Pauli noise and far faster than full statevector per shot).
-    for s in range(n_samples):
-        # depolarizing: each data qubit flips (X) with prob 2p/3 contributing
-        # to Z-stabilizers; we track X-error chains -> logical X parity.
-        x_errors = (np.random.random(n_data) < (2.0 * p_err / 3.0)).astype(np.int8)
-        for j, support in enumerate(stabs):
-            syndromes[s, j] = x_errors[support].sum() % 2
-        # logical observable: parity of a representative error chain across
-        # the lattice (left boundary to right boundary, top row).
-        logical_chain = [r * d + 0 for r in range(d)]
-        labels[s] = x_errors[logical_chain].sum() % 2
-
-    return syndromes, labels, n_stab
+def syndrome_index(syndromes) -> np.ndarray:
+    return syndromes.astype(np.int64) @ (1 << np.arange(syndromes.shape[1]))
 
 
 class CNNDecoder(nn.Module):
-    """Ising-style learned decoder: small 1D-conv net over the syndrome vector."""
-    def __init__(self, n_stab: int):
+    """Small 2D CNN. X and Z checks are separate channels on the (d+1) x (d+1) check grid."""
+    def __init__(self, d: int, width: int = 32):
         super().__init__()
+        x_checks, z_checks, _, _ = rotated_surface_code(d)
+        side = d + 1
+        cells = [r * side + c for (r, c), _ in x_checks] + [side * side + r * side + c for (r, c), _ in z_checks]
+        self.register_buffer("cells", torch.tensor(cells))
+        self.side = side
         self.net = nn.Sequential(
-            nn.Linear(n_stab, 128), nn.ReLU(),
-            nn.Linear(128, 128), nn.ReLU(),
-            nn.Linear(128, 1),
+            nn.Conv2d(2, width, 3, padding=1), nn.ReLU(),
+            nn.Conv2d(width, width, 3, padding=1), nn.ReLU(),
+            nn.Flatten(), nn.Linear(width * side * side, 64), nn.ReLU(),
+            nn.Linear(64, 1),
         )
 
-    def forward(self, x):
-        return self.net(x).squeeze(-1)
+    def forward(self, syndromes):
+        grid = syndromes.new_zeros(len(syndromes), 2 * self.side ** 2)
+        grid[:, self.cells] = syndromes
+        return self.net(grid.view(-1, 2, self.side, self.side)).squeeze(-1)
 
 
-def memoryless_baseline(syndromes_train, labels_train, syndromes_test):
-    """
-    Memoryless / independence-assuming baseline: a single logistic regression
-    treating each stabilizer independently (no learned cross-correlations).
-    Stand-in for a static MWPM-style decoder's expressivity on this task.
+def train_cnn(X, y, d: int, seed: int) -> CNNDecoder:
+    torch.manual_seed(seed)
+    model = CNNDecoder(d).to(DEVICE)
+    X, y = torch.tensor(X, device=DEVICE), torch.tensor(y, device=DEVICE)
+    opt = torch.optim.Adam(model.parameters(), lr=2e-3)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, SIM_EPOCHS)
+    loss_fn = nn.BCEWithLogitsLoss()
+    for _ in range(SIM_EPOCHS):
+        for batch in torch.randperm(len(X), device=DEVICE).split(SIM_BATCH):
+            opt.zero_grad()
+            loss_fn(model(X[batch]), y[batch]).backward()
+            opt.step()
+        sched.step()
+    return model.eval()
+
+
+def linear_baseline(syndromes_train, labels_train, syndromes_test):
+    """Logistic regression on the raw syndrome bits.
+
+    A linear model cannot represent the parities that decoding needs, so this is
+    a weak reference. It is not a stand-in for matching.
     """
     from sklearn.linear_model import LogisticRegression
     clf = LogisticRegression(max_iter=2000, C=1.0)
@@ -144,44 +184,38 @@ def memoryless_baseline(syndromes_train, labels_train, syndromes_test):
 
 
 def run_simulated_arm():
+    d, p = SURFACE_DIST, PHYS_ERROR
     print("\n" + "=" * 70)
-    print("SIMULATED ARM — distance-%d surface code, p=%.3f" % (SURFACE_DIST, PHYS_ERROR))
+    print(f"SIMULATED ARM — distance-{d} rotated surface code, p={p:.3f}")
     print("=" * 70)
 
-    X, y, n_stab = generate_surface_code_data(SURFACE_DIST, N_SYNDROMES, PHYS_ERROR)
-    print(f"  syndromes: {X.shape}, logical-flip rate: {y.mean():.3f}, stabilizers: {n_stab}")
+    train_rng, test_rng = (np.random.default_rng(s) for s in np.random.SeedSequence(SEED).spawn(2))
+    Xtr, ytr = generate_surface_code_data(d, N_TRAIN, p, train_rng)
+    Xte, yte = generate_surface_code_data(d, N_TEST, p, test_rng)
 
-    n_tr = int(0.8 * len(X))
-    Xtr, Xte = X[:n_tr], X[n_tr:]
-    ytr, yte = y[:n_tr], y[n_tr:]
+    def ler(pred):
+        return float((np.asarray(pred) != yte).mean())
 
-    # ---- learned decoder ----
-    model = CNNDecoder(n_stab).to(DEVICE)
-    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
-    loss_fn = nn.BCEWithLogitsLoss()
-    Xtr_t = torch.tensor(Xtr, device=DEVICE)
-    ytr_t = torch.tensor(ytr, device=DEVICE)
-    Xte_t = torch.tensor(Xte, device=DEVICE)
+    result = {"distance": d, "phys_error": p, "n_train": N_TRAIN, "n_test": N_TEST,
+              "always_no_flip_ler": ler(np.zeros_like(yte)),
+              "linear_ler": ler(linear_baseline(Xtr, ytr, Xte))}
+    if d == 3:
+        table, result["exact_optimum"] = exact_optimum(p)
+        result["optimal_decoder_ler"] = ler(table[syndrome_index(Xte)])
 
-    for ep in range(EPOCHS):
-        model.train()
-        opt.zero_grad()
-        loss = loss_fn(model(Xtr_t), ytr_t)
-        loss.backward()
-        opt.step()
+    result["cnn_ler"] = []
+    for k in range(SIM_REPEATS):
+        model = train_cnn(Xtr, ytr, d, SEED + k)
+        with torch.no_grad():
+            pred = torch.cat([model(b) > 0 for b in torch.tensor(Xte, device=DEVICE).split(65536)])
+        result["cnn_ler"].append(ler(pred.cpu().numpy()))
 
-    model.eval()
-    with torch.no_grad():
-        learned_pred = (torch.sigmoid(model(Xte_t)).cpu().numpy() > 0.5).astype(np.float32)
-    learned_ler = float((learned_pred != yte).mean())
-
-    # ---- memoryless baseline ----
-    base_pred = memoryless_baseline(Xtr, ytr, Xte)
-    base_ler = float((base_pred != yte).mean())
-
-    print(f"  learned decoder  logical error rate: {learned_ler:.4f}")
-    print(f"  memoryless base  logical error rate: {base_ler:.4f}")
-    return {"learned_ler": learned_ler, "baseline_ler": base_ler}
+    print(f"  always guess 'no flip'   LER {result['always_no_flip_ler']:.4f}")
+    print(f"  linear baseline          LER {result['linear_ler']:.4f}")
+    print(f"  CNN ({SIM_REPEATS} trainings)        LER {', '.join(f'{v:.4f}' for v in result['cnn_ler'])}")
+    if d == 3:
+        print(f"  optimal decoder          LER {result['optimal_decoder_ler']:.4f}  (exact {result['exact_optimum']:.4f})")
+    return result
 
 
 # =============================================================================
@@ -312,9 +346,12 @@ def plot_results(sim, real, out_dir: Path):
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.5))
 
     if sim:
-        axes[0].bar(["learned\ndecoder", "memoryless\nbaseline"],
-                    [sim["learned_ler"], sim["baseline_ler"]],
-                    color=["#2a9d8f", "#e76f51"])
+        bars = {"always\n'no flip'": sim["always_no_flip_ler"], "linear": sim["linear_ler"],
+                "CNN\n(mean)": float(np.mean(sim["cnn_ler"]))}
+        if "exact_optimum" in sim:
+            bars["optimal\n(exact)"] = sim["exact_optimum"]
+        axes[0].bar(list(bars), list(bars.values()),
+                    color=["#8d99ae", "#e76f51", "#2a9d8f", "#264653"][:len(bars)])
         axes[0].set_ylabel("logical error rate (lower = better)")
         axes[0].set_title("Simulated arm — surface-code QEC")
 
@@ -336,6 +373,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-sim", action="store_true")
     ap.add_argument("--skip-real", action="store_true")
+    ap.add_argument("--results-dir", type=Path, default=RESULTS_DIR)
     args = ap.parse_args()
 
     print(f"device: {DEVICE}  ({torch.cuda.get_device_name(0) if DEVICE.type=='cuda' else 'cpu'})")
@@ -343,10 +381,10 @@ def main():
     sim = None if args.skip_sim else run_simulated_arm()
     real = None if args.skip_real else run_real_arm()
 
-    plot_results(sim, real, RESULTS_DIR)
+    plot_results(sim, real, args.results_dir)
 
     # log the run
-    log = RESULTS_DIR / "logs" / "last_run.json"
+    log = args.results_dir / "logs" / "last_run.json"
     log.parent.mkdir(parents=True, exist_ok=True)
     json.dump({"simulated": sim, "real": real}, open(log, "w"), indent=2)
     print(f"  metrics logged: {log}")
